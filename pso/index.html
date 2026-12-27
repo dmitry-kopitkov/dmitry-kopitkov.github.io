@@ -2109,19 +2109,30 @@ for (let i = 0, t = 0; i < G2 - 1; i++) for (let j = 0; j < G2 - 1; j++, t += 6)
 // the cue on the 3D views goes once a view has been turned, for the rest of the visit
 const turned = () => { document.documentElement.classList.add('turned'); try { sessionStorage.setItem('pso-turned', '1'); } catch {} };
 try { if (sessionStorage.getItem('pso-turned')) document.documentElement.classList.add('turned'); } catch {}
-function view3d(cv, redraw, click, o = {}) {
-  const v = { az: -.6, el: .62, zoom: 1, pan: [0, 0], pts: null }, gl = cv.getContext('webgl2', { antialias: true });
-  let W = 0, H = 0, k = 1, cx = 0, C = 1, S = 0, CE = 1, SE = 0, drag = null;
-  if (!gl) { cv.insertAdjacentHTML('afterend', '<p class="err">This view needs WebGL 2, which this browser has turned off.</p>'); v.draw = () => {}; return v; }
-  // ponytail: a lost WebGL context (rare, on some phones) is not rebuilt; reloading the page restores the view
+// One WebGL context draws every 3D view, and each view copies the picture onto its own 2D canvas: browsers keep only a few live
+// WebGL contexts (8 on Android) and drop the oldest beyond that. If the context is lost (a GPU reset), the views keep their last
+// picture and are redrawn once it comes back.
+const G3 = { cv: document.createElement('canvas'), views: new Set(), ready: false };
+function gl3() {
+  const gl = G3.gl ??= G3.cv.getContext('webgl2', { antialias: true });
+  if (!gl || G3.ready || gl.isContextLost()) return gl; // made once, and again only once a lost context is back
+  if (!G3.watch) { G3.watch = true; G3.cv.addEventListener('webglcontextlost', e => { e.preventDefault(); G3.ready = false; }); G3.cv.addEventListener('webglcontextrestored', () => G3.views.forEach(f => f())); }
   const pr = gl.createProgram();
-  for (const [t, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]]) { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(pr, s); }
+  for (const [t, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]]) { const sh = gl.createShader(t); gl.shaderSource(sh, src); gl.compileShader(sh); gl.attachShader(pr, sh); }
   gl.linkProgram(pr); gl.useProgram(pr);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
-  const vb = gl.getParameter(gl.ARRAY_BUFFER_BINDING), tb = gl.createBuffer(); // vertices; the tint, an attribute of its own
+  gl.bindBuffer(gl.ARRAY_BUFFER, G3.vb = gl.createBuffer()); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0); // vertices
+  G3.tb = gl.createBuffer(); // the tint, an attribute of its own
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, TRI, gl.STATIC_DRAW);
   gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // colors are premultiplied
-  const loc = {}, set = u => { for (const n in u) { const l = loc[n] ??= gl.getUniformLocation(pr, n), x = u[n]; n === 'mode' ? gl.uniform1i(l, x) : n === 'M' ? gl.uniformMatrix4fv(l, false, x) : x.length ? gl[`uniform${x.length}fv`](l, x) : gl.uniform1f(l, x); } };
+  Object.assign(G3, { pr, loc: {}, ready: true });
+  return gl;
+}
+function view3d(cv, redraw, click, o = {}) {
+  const v = { az: -.6, el: .62, zoom: 1, pan: [0, 0], pts: null }, gl = gl3(), ctx = cv.getContext('2d');
+  let W = 0, H = 0, k = 1, cx = 0, C = 1, S = 0, CE = 1, SE = 0, drag = null;
+  if (!gl) { cv.insertAdjacentHTML('afterend', '<p class="err">This view needs WebGL 2, which this browser has turned off.</p>'); v.draw = () => {}; return v; }
+  G3.views.add(redraw);
+  const set = u => { for (const n in u) { const l = G3.loc[n] ??= gl.getUniformLocation(G3.pr, n), x = u[n]; n === 'mode' ? gl.uniform1i(l, x) : n === 'M' ? gl.uniformMatrix4fv(l, false, x) : x.length ? gl[`uniform${x.length}fv`](l, x) : gl.uniform1f(l, x); } };
   const M = new Float32Array(16), V = new Float32Array(4 * G2 * G2), put = a => gl.bufferData(gl.ARRAY_BUFFER, a, gl.DYNAMIC_DRAW);
   const labels = ['<var>x</var><sub>1</sub>', '<var>x</var><sub>2</sub>'].map(t => { const s = document.createElement('span'); s.className = 'ax3'; s.innerHTML = t; s.setAttribute('aria-hidden', 'true'); cv.after(s); return s; });
   const scale = o.axis ? E('svg', { class: 'ax3f', 'aria-hidden': 'true' }) : null; if (scale) cv.after(scale);
@@ -2132,8 +2143,10 @@ function view3d(cv, redraw, click, o = {}) {
   };
   v.draw = ({ surf, cage, dots }) => { // false while hidden
     W = Math.round(cv.clientWidth * devicePixelRatio); H = Math.round(cv.clientHeight * devicePixelRatio);
-    if (!W || !H) return false;
+    if (!W || !H || gl.isContextLost() || !gl3()) return false; // a lost context: the view keeps its last picture
     if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+    if (G3.cv.width < W || G3.cv.height < H) { G3.cv.width = Math.max(G3.cv.width, W); G3.cv.height = Math.max(G3.cv.height, H); }
+    gl.bindBuffer(gl.ARRAY_BUFFER, G3.vb);
     C = Math.cos(v.az); S = Math.sin(v.az); CE = Math.cos(v.el); SE = Math.sin(v.el);
     const px = devicePixelRatio, room = scale ? 44 * px : 0; // room on the left for the height scale
     cx = (W + room) / 2;
@@ -2162,7 +2175,7 @@ function view3d(cv, redraw, click, o = {}) {
     }
     put(V);
     set({ mode: 1, lo: R.card, hi: R.fg, edge: R.fg, ink: R[surf.ink ?? 'fg'], grid: +(surf.grid ?? 0), mark: surf.mark ?? [0, 0, 0, 0], lift: 0, alpha: 1, up: R.up, dn: R.down }); // grid: true or 1 a lattice, 2 one that vanishes on steep walls
-    if (surf.tint) { gl.bindBuffer(gl.ARRAY_BUFFER, tb); gl.bufferData(gl.ARRAY_BUFFER, surf.tint, gl.DYNAMIC_DRAW); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 0, 0); gl.bindBuffer(gl.ARRAY_BUFFER, vb); }
+    if (surf.tint) { gl.bindBuffer(gl.ARRAY_BUFFER, G3.tb); gl.bufferData(gl.ARRAY_BUFFER, surf.tint, gl.DYNAMIC_DRAW); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 0, 0); gl.bindBuffer(gl.ARRAY_BUFFER, G3.vb); }
     if (see) { gl.colorMask(false, false, false, false); gl.drawElements(gl.TRIANGLES, TRI.length, gl.UNSIGNED_SHORT, 0); gl.colorMask(true, true, true, true); gl.depthFunc(gl.LEQUAL); set({ alpha: surf.alpha }); } // only the nearest layer shows
     gl.drawElements(gl.TRIANGLES, TRI.length, gl.UNSIGNED_SHORT, 0); gl.depthFunc(gl.LESS); gl.disableVertexAttribArray(1);
     if (!see) drawDots();
@@ -2171,6 +2184,7 @@ function view3d(cv, redraw, click, o = {}) {
       put(FLOOR.map((c, i) => i % 4 === 2 ? -surf.lo / (surf.hi - surf.lo) : c)); gl.depthMask(false);
       set({ mode: 0, lo: R.fg, edge: R.subtle, alpha: .06, lift: -.002, mark: [0, 0, 0, 0] }); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
+    ctx.clearRect(0, 0, W, H); ctx.drawImage(G3.cv, 0, G3.cv.height - H, W, H, 0, 0, W, H); // the picture, from the shared buffer's lower left corner
     // the names of the axes, on the near edges of the floor
     [[0, C > 0 ? -1.18 : 1.18], [S > 0 ? -1.18 : 1.18, 0]].forEach(([a, b], i) => { const [x, y] = at(a, b, 0); labels[i].style.left = cv.offsetLeft + x / px + 'px'; labels[i].style.top = cv.offsetTop + y / px + 'px'; });
     if (scale) { // the height scale, on the corner of the floor nearest the left edge
